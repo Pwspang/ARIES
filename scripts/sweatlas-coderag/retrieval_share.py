@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Share of CodeRAG MCP calls among all agent tool calls.
 
-Covers both served backends: claude-context (coderag: search_code) and the
-SWE-QA-Agent baseline (sweqa: get_repo_structure, search_content, read_file).
+Covers the served backends: claude-context (coderag: search_code), the
+SWE-QA-Agent baseline (sweqa: get_repo_structure, search_content, read_file) and
+the Graphify code graph (graphify: query_graph, get_node, get_neighbors,
+get_community, god_nodes, graph_stats, shortest_path).
 
 Reads the harness session exports under each task's harness[-turn-NN]/telemetry/
 (the only place MCP calls are recorded; they bypass the SSH ToolBridge) and
@@ -15,10 +17,11 @@ joins evaluation results from run-result.json. Both formats are read:
 
 Usage: retrieval_share.py [--json] [--repos repos.json] RUN_DIR [RUN_DIR...]
 
-retrieval = retrieval-tool calls (search_code, or the three SWE-QA tools) /
-all tool calls. MCP tools carry a server prefix: OpenClaw <server>__<tool>
-(coderag__search_code, sweqa__read_file), Hermes mcp__<server>__<tool>. The
-SWE-QA tools count only with a prefix, because Hermes has a built-in read_file.
+retrieval = retrieval-tool calls (search_code, the three SWE-QA tools, or the
+Graphify tools) / all tool calls. MCP tools carry a server prefix: OpenClaw
+<server>__<tool> (coderag__search_code, sweqa__read_file, graphify__query_graph),
+Hermes mcp__<server>__<tool>. The SWE-QA and Graphify tools count only with a
+prefix, because Hermes has a built-in read_file and the Graphify names are generic.
 """
 import argparse
 import collections
@@ -28,8 +31,11 @@ import pathlib
 import sys
 
 SWEQA_TOOLS = {"get_repo_structure", "search_content", "read_file"}
-CODERAG_TOOLS = {"search_code", "index_codebase", "get_indexing_status", "clear_index"} | SWEQA_TOOLS
-RETRIEVAL_TOOLS = {"search_code"} | SWEQA_TOOLS
+GRAPHIFY_TOOLS = {"query_graph", "get_node", "get_neighbors", "get_community",
+                  "god_nodes", "graph_stats", "shortest_path"}
+PREFIXED_ONLY = SWEQA_TOOLS | GRAPHIFY_TOOLS
+CODERAG_TOOLS = {"search_code", "index_codebase", "get_indexing_status", "clear_index"} | PREFIXED_ONLY
+RETRIEVAL_TOOLS = {"search_code"} | SWEQA_TOOLS | GRAPHIFY_TOOLS
 
 
 def coderag_tool(name: str) -> str | None:
@@ -40,7 +46,7 @@ def coderag_tool(name: str) -> str | None:
             if tail in CODERAG_TOOLS and name != tail:
                 return tail
     # Unprefixed names: claude-context only (Hermes's own read_file is not sweqa's).
-    return name if name in CODERAG_TOOLS - SWEQA_TOOLS else None
+    return name if name in CODERAG_TOOLS - PREFIXED_ONLY else None
 
 
 def hermes_calls(session):

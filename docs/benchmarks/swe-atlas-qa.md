@@ -144,5 +144,6 @@ entry point) before the first run.
 
 To measure how much of the agent's tool use is code retrieval when a code RAG
 is available, see [SWE-Atlas QA with a CodeRAG tool](swe-atlas-qa-coderag.md).
-It adds an offline-built, read-only claude-context index per repository through
-`harness.mcp_servers`, without changing the benchmark or its grading.
+It adds an offline-built, read-only retrieval backend per repository (a
+claude-context index, or a Graphify code graph) through `harness.mcp_servers`,
+without changing the benchmark or its grading.

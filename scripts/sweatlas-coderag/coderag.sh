@@ -11,10 +11,16 @@
 #   coderag.sh serve-sweqa [slug...]  start the SWE-QA-Agent baseline servers (get_repo_structure,
 #                                     search_content, read_file) over the same index
 #   coderag.sh check-sweqa [slug...]  all three tools answer and read_file refuses paths outside /app
-#   coderag.sh profiles BASE.json     per-repo coderag, sweqa and baseline ARIES profiles into $STATE/profiles
-#                                     (coderag and sweqa profiles also set benchmark.instruction_append)
-#   coderag.sh ports                  slug -> host ports -> MCP URLs (coderag, sweqa)
-#   coderag.sh down                   stop MCP servers and Milvus (index kept in $STATE/milvus/data)
+#   coderag.sh graphify-image         build the Graphify image (code-graph backend)
+#   coderag.sh graphify-build [slug...]  offline AST-only code graph per repo into $STATE/graphify/<slug>;
+#                                     accepted builds write $STATE/build/manifest-graphify-<slug>.json
+#   coderag.sh serve-graphify [slug...]  start read-only Streamable HTTP Graphify MCP servers (one per repo)
+#   coderag.sh check-graphify [slug...]  tool list, graph_stats, query_graph paths exist under /app,
+#                                     project_path ignored, PR tools refused (from another network)
+#   coderag.sh profiles BASE.json     per-repo coderag, sweqa, graphify and baseline ARIES profiles into
+#                                     $STATE/profiles (all but baseline also set benchmark.instruction_append)
+#   coderag.sh ports                  slug -> host ports -> MCP URLs (coderag, sweqa, graphify)
+#   coderag.sh down                   stop MCP servers and Milvus (index and graphs kept)
 #
 # Environment:
 #   CODERAG_STATE          state directory (default: <repo>/.cache/coderag; gitignored)
@@ -26,6 +32,10 @@
 #                          (default: require the tool for retrieval; set empty to omit)
 #   SWEQA_INSTRUCTION_APPEND    benchmark.instruction_append for the sweqa profiles
 #                          (default: require the three tools for all retrieval; set empty to omit)
+#   GRAPHIFY_TOOLS         space-separated Graphify tool allow-list (default: all seven graph tools)
+#   GRAPHIFY_INSTRUCTION_APPEND benchmark.instruction_append for the graphify profiles
+#                          (default: require the graph tools to locate code; set empty to omit)
+#   GRAPHIFY_CHECK_QUERY   query_graph question used by check-graphify (default: main entry point)
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 repo_root="$(cd "$here/../.." && pwd)"
@@ -38,13 +48,18 @@ DEFAULT_INSTRUCTION_APPEND='A semantic code search tool, search_code from the co
 INSTRUCTION_APPEND="${CODERAG_INSTRUCTION_APPEND-$DEFAULT_INSTRUCTION_APPEND}"
 DEFAULT_SWEQA_INSTRUCTION_APPEND='Three code-retrieval tools from the sweqa MCP server cover the repository at /app: get_repo_structure (directory tree), search_content (semantic code search returning snippets with file paths and line ranges) and read_file (file contents with line numbers, optionally a line range). You MUST use these tools for all code retrieval (exploring the layout, locating code and reading files) instead of shell commands such as ls, find, grep, rg, cat, sed or head. Use the shell only to run or build code.'
 SWEQA_INSTRUCTION_APPEND="${SWEQA_INSTRUCTION_APPEND-$DEFAULT_SWEQA_INSTRUCTION_APPEND}"
+DEFAULT_GRAPHIFY_INSTRUCTION_APPEND='Code-graph tools from the graphify MCP server index the repository at /app: query_graph (code related to a question, with its call/import/reference neighbourhood), get_node and get_neighbors (one symbol and its edges), shortest_path (how two symbols connect), and get_community, god_nodes and graph_stats (architecture overview). Results give file paths relative to /app with line numbers. You MUST use these tools to locate code instead of grep, find or ls. Use shell commands only to read specific lines of files the tools returned, or to run code.'
+GRAPHIFY_INSTRUCTION_APPEND="${GRAPHIFY_INSTRUCTION_APPEND-$DEFAULT_GRAPHIFY_INSTRUCTION_APPEND}"
+GRAPHIFY_TOOLS="${GRAPHIFY_TOOLS:-}"
 
 IMAGE=aries-coderag:0.1.15
+GRAPHIFY_IMAGE=aries-graphify:0.9.108
 MILVUS_IMAGE=milvusdb/milvus:v2.6.4
 NET=coderag
 MILVUS=coderag-milvus
 PORT_BASE=8201
 SWEQA_PORT_BASE=8221
+GRAPHIFY_PORT_BASE=8241
 
 repos_json() {
   [ -f "$STATE/repos.json" ] || { echo "$STATE/repos.json missing: run coderag.sh repos" >&2; exit 1; }
@@ -54,6 +69,7 @@ slugs_all() { python3 -I -c 'import json,sys; print("\n".join(json.load(open(sys
 index_of() { slugs_all | grep -nx "$1" | cut -d: -f1; }
 port_of() { echo $((PORT_BASE + $(index_of "$1") - 1)); }
 sweqa_port_of() { echo $((SWEQA_PORT_BASE + $(index_of "$1") - 1)); }
+graphify_port_of() { echo $((GRAPHIFY_PORT_BASE + $(index_of "$1") - 1)); }
 pick() { if [ $# -eq 0 ]; then slugs_all; else printf '%s\n' "$@"; fi; }
 image_of() { python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]]["image"])' "$(repos_json)" "$1"; }
 
@@ -244,21 +260,104 @@ check() {
   done
 }
 
+# Graphify backend (graphify-image/): an AST-only code graph per repository, built
+# offline and served read-only. Needs no Milvus and no embedding endpoint.
+graphify_image() {
+  docker build -q -t "$GRAPHIFY_IMAGE" "$here/graphify-image" >/dev/null && echo "built $GRAPHIFY_IMAGE"
+}
+
+graphify_build() {
+  mkdir -p "$STATE/build" "$STATE/graphify"
+  image_id="$(docker image inspect --format '{{.Id}}' "$GRAPHIFY_IMAGE")" \
+    || { echo "$GRAPHIFY_IMAGE missing: run coderag.sh graphify-image" >&2; exit 1; }
+  for slug in $(pick "$@"); do
+    [ -f "$STATE/repos/$slug.digest" ] || { echo "$slug not extracted (run coderag.sh extract $slug)" >&2; exit 1; }
+    out="$STATE/graphify/$slug"; manifest="$STATE/build/manifest-graphify-$slug.json"
+    log="$STATE/graphify/build-$slug.log"; name="graphify-build-$slug"
+    rm -f "$manifest"; rm -rf "$out.tmp"; mkdir -p "$out.tmp"
+    echo "== graphify-build $slug"
+    start="$(date +%s)"
+    # The repository is mounted read-only; graphify writes only under --out.
+    if ! docker run --rm --name "$name" --user "$(id -u):$(id -g)" -e HOME=/tmp \
+      -v "$STATE/repos/$slug:/app:ro" -v "$out.tmp:/out" \
+      "$GRAPHIFY_IMAGE" graphify extract /app --code-only --out /out > "$log" 2>&1; then
+      docker rm -f "$name" >/dev/null 2>&1 || true; rm -rf "$out.tmp"
+      echo "   REJECTED: extract failed, see $log" >&2; exit 1
+    fi
+    seconds=$(( $(date +%s) - start ))
+    if ! python3 -I - "$out.tmp/graphify-out/graph.json" "$manifest" "$STATE/repos/$slug.digest" \
+      "$GRAPHIFY_IMAGE" "$image_id" "$seconds" <<'EOF'
+import json, sys
+graph_path, manifest, digest, image, image_id, seconds = sys.argv[1:]
+g = json.load(open(graph_path))
+nodes, edges = g.get("nodes") or [], g.get("links") or g.get("edges") or []
+bad = [n.get("source_file") for n in nodes
+       if (n.get("source_file") or "").startswith(("/", "..")) and n.get("file_type") == "code"]
+if not nodes or not edges:
+    sys.exit(f"   REJECTED: {len(nodes)} nodes, {len(edges)} edges")
+if bad:
+    sys.exit(f"   REJECTED: source_file not relative to /app: {bad[:3]}")
+meta = g.get("graph") or {}
+m = {"backend": "graphify", "graph_schema_version": meta.get("schema_version"),
+     "graphify_version": meta.get("graphify_version"), "code_only": True,
+     "nodes": len(nodes), "edges": len(edges), "built_at_commit": g.get("built_at_commit"),
+     "graphify_image": image, "graphify_image_id": image_id,
+     "image_digest": open(digest).read().strip(), "build_seconds": int(seconds)}
+json.dump(m, open(manifest, "w"), indent=2)
+print(f"   accepted ({m['nodes']} nodes, {m['edges']} edges, {m['build_seconds']} s)")
+EOF
+    then rm -rf "$out.tmp"; echo "   see $log" >&2; exit 1; fi
+    rm -rf "$out" && mv "$out.tmp" "$out"
+  done
+}
+
+serve_graphify() {
+  # Not the default bridge: a client there (the check, or a harness container) cannot reach a
+  # port published by another default-bridge container through the host address.
+  docker network inspect "$NET" >/dev/null 2>&1 || docker network create "$NET" >/dev/null
+  for slug in $(pick "$@"); do
+    [ -f "$STATE/build/manifest-graphify-$slug.json" ] || { echo "no accepted graphify build for $slug" >&2; exit 1; }
+    port="$(graphify_port_of "$slug")"; name="graphify-serve-$slug"
+    docker rm -f "$name" >/dev/null 2>&1 || true
+    # Working directory = the graph's parent, so query output names graphify-out/graph.json, not a host path.
+    docker run -d --name "$name" --network "$NET" --restart unless-stopped -e GRAPHIFY_TOOLS="$GRAPHIFY_TOOLS" \
+      -v "$STATE/graphify/$slug:/srv/graph:ro" -w /srv/graph -p "0.0.0.0:$port:8000" \
+      "$GRAPHIFY_IMAGE" python /opt/graphify/serve-graphify.py --graph graphify-out/graph.json >/dev/null
+    echo "$slug -> http://$HOST_ADDR:$port/mcp"
+  done
+}
+
+check_graphify() {
+  for slug in $(pick "$@"); do
+    port="$(graphify_port_of "$slug")"
+    echo "== check-graphify $slug via http://$HOST_ADDR:$port/mcp"
+    # Large graphs (grafana, wp-calypso) take tens of seconds to load.
+    for _ in $(seq 1 120); do curl -fsS "http://$HOST_ADDR:$port/healthz" >/dev/null 2>&1 && break; sleep 1; done
+    # Default bridge network: the same path an ARIES harness container takes.
+    docker run --rm -e GRAPHIFY_TOOLS="$GRAPHIFY_TOOLS" -v "$STATE/repos/$slug:/app:ro" "$GRAPHIFY_IMAGE" \
+      python /opt/graphify/mcp-check-graphify.py "http://$HOST_ADDR:$port/mcp" "${GRAPHIFY_CHECK_QUERY:-main entry point}" \
+      || { echo "   FAILED" >&2; exit 1; }
+    echo "   ok"
+  done
+}
+
 profiles() {
   base="${1:?usage: coderag.sh profiles BASE_PROFILE.json}"
   mkdir -p "$STATE/profiles"
   python3 -I - "$base" "$HOST_ADDR" "$PORT_BASE" "$(repos_json)" "$STATE/profiles" "$INSTRUCTION_APPEND" \
-    "$SWEQA_PORT_BASE" "$SWEQA_INSTRUCTION_APPEND" <<'EOF'
+    "$SWEQA_PORT_BASE" "$SWEQA_INSTRUCTION_APPEND" "$GRAPHIFY_PORT_BASE" "$GRAPHIFY_INSTRUCTION_APPEND" <<'EOF'
 import json, pathlib, sys
 base_path, host, port_base = pathlib.Path(sys.argv[1]).resolve(), sys.argv[2], int(sys.argv[3])
 repos = json.loads(pathlib.Path(sys.argv[4]).read_text())
 out = pathlib.Path(sys.argv[5])
-# variant -> (MCP server name, port base, instruction_append); baseline has none.
-tools = {"coderag": ("coderag", port_base, sys.argv[6].strip()),
-         "sweqa": ("sweqa", int(sys.argv[7]), sys.argv[8].strip())}
+# variant -> (MCP server name, port base, instruction_append, URL path, transport, timeout);
+# baseline has none. Graphify's query_graph takes seconds on the largest graphs, hence 120 s.
+tools = {"coderag": ("coderag", port_base, sys.argv[6].strip(), "/sse", "sse", 60),
+         "sweqa": ("sweqa", int(sys.argv[7]), sys.argv[8].strip(), "/sse", "sse", 60),
+         "graphify": ("graphify", int(sys.argv[9]), sys.argv[10].strip(), "/mcp", "streamable-http", 120)}
 base = json.loads(base_path.read_text())
 for i, (slug, entry) in enumerate(repos.items()):
-    for variant in ("coderag", "sweqa", "baseline"):
+    for variant in ("coderag", "sweqa", "graphify", "baseline"):
         p = json.loads(json.dumps(base))
         p["name"] = f"{base['name']}-{variant}-{slug.replace('_', '-')}"
         # ARIES resolves these against the profile's directory; keep them pointing where the
@@ -270,12 +369,12 @@ for i, (slug, entry) in enumerate(repos.items()):
         if runtime_file and not pathlib.Path(runtime_file).is_absolute():
             p["runtime"]["config"]["file"] = str((base_path.parent / runtime_file).resolve())
         p["benchmark"]["tasks"] = entry["tasks"]
-        servers = [s for s in p["harness"].get("mcp_servers", []) if s.get("name") not in ("coderag", "sweqa")]
+        servers = [s for s in p["harness"].get("mcp_servers", []) if s.get("name") not in tools]
         p["benchmark"].pop("instruction_append", None)
         if variant in tools:
-            server, base_port, instruction_append = tools[variant]
-            servers.append({"name": server, "url": f"http://{host}:{base_port + i}/sse",
-                            "transport": "sse", "timeout_seconds": 60})
+            server, base_port, instruction_append, url_path, transport, timeout = tools[variant]
+            servers.append({"name": server, "url": f"http://{host}:{base_port + i}{url_path}",
+                            "transport": transport, "timeout_seconds": timeout})
             if instruction_append:
                 p["benchmark"]["instruction_append"] = instruction_append
         if servers:
@@ -290,12 +389,13 @@ EOF
 
 ports() {
   for slug in $(slugs_all); do
-    echo "$slug coderag http://$HOST_ADDR:$(port_of "$slug")/sse sweqa http://$HOST_ADDR:$(sweqa_port_of "$slug")/sse"
+    echo "$slug coderag http://$HOST_ADDR:$(port_of "$slug")/sse sweqa http://$HOST_ADDR:$(sweqa_port_of "$slug")/sse" \
+      "graphify http://$HOST_ADDR:$(graphify_port_of "$slug")/mcp"
   done
 }
 
 down() {
-  for slug in $(slugs_all); do docker rm -f "coderag-serve-$slug" "coderag-sweqa-$slug" >/dev/null 2>&1 || true; done
+  for slug in $(slugs_all); do docker rm -f "coderag-serve-$slug" "coderag-sweqa-$slug" "graphify-serve-$slug" >/dev/null 2>&1 || true; done
   docker stop "$MILVUS" >/dev/null 2>&1 || true
 }
 
@@ -309,8 +409,12 @@ case "$cmd" in
   check) secrets; check "$@" ;;
   serve-sweqa) secrets; serve_sweqa "$@" ;;
   check-sweqa) check_sweqa "$@" ;;
+  graphify-image) graphify_image ;;
+  graphify-build) graphify_build "$@" ;;
+  serve-graphify) serve_graphify "$@" ;;
+  check-graphify) check_graphify "$@" ;;
   profiles) profiles "$@" ;;
   ports) ports ;;
   down) down ;;
-  *) sed -n '2,29p' "$0"; exit 2 ;;
+  *) sed -n '2,38p' "$0"; exit 2 ;;
 esac
